@@ -13,26 +13,97 @@ format for import into GnuCash or other personal finance software.
 Supported statement types
 =========================
 
-* **Girokonto** (current account)
-* **Tagesgeldkonto** (savings account)
+* **Girokonto** (current account, ``account_type=CHECKING``)
+* **Tagesgeldkonto** (savings account, ``account_type=SAVINGS``)
+* **Verrechnungskonto** (securities settlement account, ``account_type=MONEYMRKT``)
 
 The plugin parses the standard PDF exported from the Consorsbank online portal.
 The PDF must have a text layer (i.e. not a scanned image); all PDFs downloaded
 directly from the portal qualify.
 
-Transaction types handled:
+Quarterly and annual depot statements (``QUARTALSDEPOTAUSZUG``,
+``JAHRESDEPOTAUSZUG``) have a different format and are not supported — the
+plugin will log a clear warning and produce no transactions for those files.
 
-* LASTSCHRIFT (direct debit) — including VISA card charges (PNNr 8999)
-* EURO-UEBERW. (SEPA credit transfer, debit and credit)
-* GIROCARD (debit card)
-* DAUERAUFTRAG (standing order)
-* GEHALT/RENTE (salary / pension)
-* GEBUEHREN / ENTGELT (fees and charges)
-* GUTSCHRIFT (credit)
+Transaction types handled
+-------------------------
+
++---------------------+-----------------------------------------------+-----------+
+| Keyword             | Description                                   | OFX type  |
++=====================+===============================================+===========+
+| LASTSCHRIFT         | Direct debit / SEPA debit                     | DIRECTDEBIT |
+| LASTSCHRIFT (8999)  | VISA card purchase (PNNr 8999)                | POS       |
+| LASTSCHRIFT (ATM)   | Cash withdrawal at another bank's ATM         | ATM       |
+| EURO-UEBERW.        | SEPA credit transfer                          | XFER      |
+| UEBERWEISUNG        | Wire transfer (older label)                   | XFER      |
+| RUECKUEW            | Return transfer (Rücküberweisung)             | XFER      |
+| GIROCARD            | Debit card payment                            | POS       |
+| DAUERAUFTRAG        | Standing order (debit)                        | REPEATPMT |
+| D-LASTSCHRIFT       | Standing order debit                          | REPEATPMT |
+| D-GUTSCHRIFT        | Standing order credit                         | XFER      |
+| GEHALT/RENTE        | Salary / pension credit                       | DIRECTDEP |
+| BEZUEGE             | Salary / benefits (older label)               | DIRECTDEP |
+| GEBUEHREN           | Bank fees                                     | SRVCHG    |
+| ENTGELT             | Charges / fees                                | SRVCHG    |
+| GUTSCHRIFT          | General credit                                | CREDIT    |
+| RETOUREN            | Returned goods / refund                       | CREDIT    |
+| STORNO              | Reversal (direction carried by amount sign)   | CREDIT    |
+| UMBUCHUNG           | Internal transfer / reclassification          | XFER      |
+| ABSCHLUSS           | Quarterly interest settlement                 | INT       |
+| ZINSEN              | Interest                                      | INT       |
+| ZINS/DIVID.         | Dividend / interest (Verrechnungskonto)       | DIV       |
+| EFFEKTEN            | Securities transaction (Verrechnungskonto)    | DEBIT     |
+| VISA                | VISA card transaction                         | POS       |
++---------------------+-----------------------------------------------+-----------+
+
+ATM detection
+-------------
+
+Cash withdrawals at foreign ATMs appear in Consorsbank statements as
+``LASTSCHRIFT`` but are reclassified to ``ATM`` when the continuation lines
+contain any of:
+
+* A BLZ-format counterparty line: ``< 760 300 80 >`` (spaced digit groups, not a BIC)
+* A VISA card reference with SB suffix: ``VISA00000001SB``
+* An ATM terminal number: ``SB 30``, ``SB 4``
+* A bank name in the payee for PNNr 8999 transactions: ``VR BANK …``, ``SPARKASSE …``
+
+**Why this is hard.**  Consorsbank records cash withdrawals using the same
+``LASTSCHRIFT`` keyword as regular direct debits — there is no dedicated
+transaction type.  The only distinguishing information is buried in the
+free-text continuation lines, whose format varies by ATM operator and has
+changed across statement generations:
+
+* Older withdrawals (Girocard at another bank's ATM) use a German sort-code
+  (*Bankleitzahl*) as the counterparty identifier instead of a BIC, written
+  as ``< 760 300 80 >`` with spaces between digit groups.
+* Withdrawals processed via the VISA network (PNNr 8999) go through the same
+  code path as VISA card purchases and carry a card reference such as
+  ``VISA 00000001 VRB-A-OAL``.  The only difference from a merchant purchase
+  is that the payee is a bank rather than a shop.
+* Some ATM terminals identify themselves with an *SB* suffix
+  (*Selbstbedienung*, i.e. self-service) or a terminal number (``SB 30``).
+
+Because no single indicator is present in every withdrawal, the plugin applies
+all four heuristics in combination.  Withdrawals that match none of them will
+be imported as ``DIRECTDEBIT`` rather than ``ATM``; the memo field will still
+contain the full raw text so you can correct the category in GnuCash manually.
+If you encounter a misclassified withdrawal, please open an issue with the
+(anonymised) continuation-line text so the detection can be extended.
 
 
 Installation
 ============
+
+Dependencies
+------------
+
+* `ofxstatement <https://github.com/kedder/ofxstatement>`_ — the conversion
+  framework this plugin hooks into
+* `pdfplumber <https://github.com/jsvine/pdfplumber>`_ — PDF text extraction
+  (pulls in ``pdfminer.six`` and ``Pillow`` automatically)
+
+Both are declared as package dependencies and installed automatically.
 
 ::
 
@@ -49,12 +120,28 @@ Or from source::
 Usage
 =====
 
-::
+Single file::
 
   $ ofxstatement convert -t consorsbank statement.pdf statement.ofx
 
+Multiple files::
+
+  $ for f in *.pdf; do
+      ofxstatement convert -t consorsbank "$f" "${f%.pdf}.ofx"
+    done
+
 The output file uses your IBAN as the account ID, so GnuCash will
 automatically associate it with the correct account on re-import.
+GnuCash deduplicates on the transaction ID, so re-importing a file
+you have already imported is safe.
+
+Enable debug logging to see exactly how the parser processes each line::
+
+  $ ofxstatement -d convert -t consorsbank statement.pdf statement.ofx
+
+Debug output includes per-line state machine decisions, type resolution,
+ATM overrides, and header field discovery — without logging any amounts,
+payee names, or IBAN digits beyond the last four.
 
 
 Development setup
@@ -63,25 +150,13 @@ Development setup
 ::
 
   $ python -m venv .venv
-  $ .venv/bin/pip install -e ".[dev]"
-
-Run the unit tests::
-
+  $ .venv/bin/pip install -e .
   $ .venv/bin/pytest tests/
-
-To run the full integration test, place a real statement PDF at
-``tests/statement.pdf`` and run::
-
-  $ .venv/bin/pytest tests/ -v
-
-To inspect the raw pdfplumber text extraction alongside the parsed
-transactions::
-
-  $ .venv/bin/python debug_pdf.py tests/statement.pdf
 
 
 Status
 ======
 
-Early development — tested against January 2026 Girokonto statements.
+Tested against Consorsbank Girokonto, Tagesgeldkonto, and Verrechnungskonto
+statements from 2016 to 2026 (200+ files).
 Feedback and pull requests welcome.
