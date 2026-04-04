@@ -30,7 +30,7 @@ Kontostand zum 31.01.26
 843,42+
 Kontoauszug 1 Konto-Nr. 0000099999 Blatt 1 / 2
 Datum 31.01.26 Bankleitzahl 123 456 78 Kontowährung EUR
-BIC CSDBDE71XXX
+BIC TESTDE71XXX
 IBAN DE00123456780000099999
 Text/Verwendungszweck Datum PNNr Wert Soll Haben
 EURO-UEBERW. 02.01. 8420 01.01. 25,47+
@@ -59,7 +59,7 @@ VISA 00000001 EXAMPLE.INFO
 PAGE_2 = """\
 Kontoauszug 1 Konto-Nr. 0000099999 Blatt 2 / 2
 Datum 31.01.26 Bankleitzahl 123 456 78 Kontowährung EUR
-BIC CSDBDE71XXX
+BIC TESTDE71XXX
 IBAN DE00123456780000099999
 Text/Verwendungszweck Datum PNNr Wert Soll Haben
 GIROCARD 10.01. 8421 10.01. 22,50-
