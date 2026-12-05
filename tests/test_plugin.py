@@ -200,8 +200,8 @@ def test_txn_row_re_no_false_positives():
     assert TXN_ROW_RE.match("Muster Versicherung AG") is None
     assert TXN_ROW_RE.match("<TESTDEM1XXX> DE00222233334444555566") is None
     assert TXN_ROW_RE.match("52,20 EUR 01.01. 10000001") is None
-    assert TXN_ROW_RE.match("26,39 USD 1,1500000 11.01. 22,95 80000007") is None
-    assert TXN_ROW_RE.match("VISA 00000001 EXAMPLE.INFO") is None
+    assert TXN_ROW_RE.match("26,39 USD 1,1500000 11.01. 22,95 10000002") is None
+    assert TXN_ROW_RE.match("VISA 00000001 example.co") is None
 
 
 # ── Header parsing ─────────────────────────────────────────────────────────────
