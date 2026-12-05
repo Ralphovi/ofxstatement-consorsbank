@@ -197,11 +197,11 @@ def test_txn_row_re_thousands():
 
 
 def test_txn_row_re_no_false_positives():
-    assert TXN_ROW_RE.match("Signal Versicherung AG") is None
-    assert TXN_ROW_RE.match("<GENODEM1DOR> DE22441600142502511600") is None
-    assert TXN_ROW_RE.match("52,20 EUR 01.01. 10357372") is None
-    assert TXN_ROW_RE.match("26,39 USD 1,1617000 11.01. 22,72 10355968") is None
-    assert TXN_ROW_RE.match("VISA 06254016 msbill.info") is None
+    assert TXN_ROW_RE.match("Muster Versicherung AG") is None
+    assert TXN_ROW_RE.match("<TESTDEM1XXX> DE00222233334444555566") is None
+    assert TXN_ROW_RE.match("52,20 EUR 01.01. 10000001") is None
+    assert TXN_ROW_RE.match("26,39 USD 1,1500000 11.01. 22,95 10000002") is None
+    assert TXN_ROW_RE.match("VISA 00000001 example.co") is None
 
 
 # ── Header parsing ─────────────────────────────────────────────────────────────
@@ -378,7 +378,7 @@ def test_atm_withdrawal_pnnr8999_bank_payee():
 
 def test_atm_blz_pattern_not_matched_by_regular_lastschrift(statement):
     # Regular LASTSCHRIFT (direct debit with BIC) must stay DIRECTDEBIT
-    txn = statement.lines[1]  # Signal Versicherung — uses <BIC> IBAN format
+    txn = statement.lines[1]  # Muster Versicherung — uses <BIC> IBAN format
     assert txn.trntype == "DIRECTDEBIT"
 
 
