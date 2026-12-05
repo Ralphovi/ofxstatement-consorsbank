@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-05
+
+### Changed
+- All test fixtures and examples use synthetic values. The code is
+  unchanged from 0.4.0, whose release was withdrawn.
+
 ## [0.4.0] - 2026-12-05
 
 ### Added
