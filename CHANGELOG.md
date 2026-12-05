@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+- `MEMO_FORMAT_VERSION` (currently 1): the payee/memo format is documented
+  in the README, logged with the plugin version, and pinned by a golden test,
+  so a change to it is always a deliberate, versioned one.
+
 ### Changed
 - The account identity is never guessed: a PDF statement without its own
   IBAN or BIC, or without a statement date, and a CSV export without a valid

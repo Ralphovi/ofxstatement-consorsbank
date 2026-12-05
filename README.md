@@ -246,6 +246,42 @@ ATM detection applies the same heuristics as the PDF parser — checking
 SB terminal indicators.
 
 
+## Payee, memo and transaction IDs (memo format 1)
+
+The payee and memo are part of this plugin's output contract: the synthesised
+transaction ID is derived from the memo, and a consumer that recognises a
+re-converted line by its date, amount and memo relies on both staying the
+same. The format is versioned as `MEMO_FORMAT_VERSION` (currently **1**,
+logged with the plugin version on every conversion); any change to it bumps
+the version and is noted in the CHANGELOG.
+
+**PDF statements** — a transaction is its row (`Text  DD.MM.  PNNr  DD.MM.
+amount`) plus the continuation lines below it, each stripped, empty ones
+dropped, in PDF order:
+
+- `NAME` (payee): `<Text> – <first continuation line>` (an en dash with a
+  space either side), or just `<Text>` when there is no continuation line.
+- `MEMO`: the remaining continuation lines joined with ` | `; if there are
+  none the memo is empty and the OFX has no `MEMO` element (the ID then hashes
+  an empty memo).
+- `FITID`: the first 16 hex digits of the SHA-256 of the UTF-8 string
+  `<booking date>|<amount>|<PNNr>|<memo>`, where the booking date is the
+  midnight datetime in ISO form (`2026-01-02T00:00:00`) and the amount the
+  signed decimal (`25.47`, `-349.91`).
+
+**CSV exports**:
+
+- `NAME`: `<Buchungstext> – <Sender / Empfänger>`, or just `<Buchungstext>`
+  when `Sender / Empfänger` is empty (fee and interest rows); each stripped.
+- `MEMO`: `<Verwendungszweck>`, stripped.
+- `FITID`: SHA-256 as above of
+  `<booking date>|<amount>|<Buchungstext>:<row index>|<memo>`, where the row
+  index counts every line after the column header from 0, skipped ones
+  included — so the ID also depends on the row's position in the export.
+
+Depot documents keep their own memo texts (see *Depot documents*); their IDs
+do not depend on the memo.
+
 ## Caveats
 
 The transaction type mappings marked ○ in the PDF and CSV tables above have

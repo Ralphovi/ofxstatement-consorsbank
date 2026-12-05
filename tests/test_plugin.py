@@ -806,6 +806,96 @@ def test_warn_on_balance_inconsistency(caplog):
     assert any("Balance check failed" in r.message for r in caplog.records)
 
 
+# ── Memo format is pinned (#30) ────────────────────────────────────────────────
+#
+# A change to how payee or memo are built changes what a consumer sees for an
+# already-imported line (and, through the memo, every FITID). If one of these
+# tests fails, the change is deliberate only with MEMO_FORMAT_VERSION bumped,
+# the README section updated and the expected values below replaced.
+
+
+def test_memo_format_version():
+    from ofxstatement_consorsbank import MEMO_FORMAT_VERSION
+
+    assert MEMO_FORMAT_VERSION == 1
+
+
+def test_pdf_memo_format_is_pinned(statement):
+    assert [(sl.payee, sl.memo, sl.id) for sl in statement.lines[:3]] == [
+        (
+            "EURO-UEBERW. – Counterparty Name",
+            "<TESTDE71XXX> DE00111122223333444455",
+            "7b7c1dd3ab37afb8",
+        ),
+        (
+            "LASTSCHRIFT – Muster Versicherung AG",
+            (
+                "<TESTDEM1XXX> DE00222233334444555566 | Mandate 12345678 Beitrag 01/2026"
+                " | DE00ZZZ00000000001 | 12345678MU00001"
+            ),
+            "27f9fb65eb8ec94a",
+        ),
+        (
+            "LASTSCHRIFT – EXAMPLE*CLOUD SERVICE CC G",
+            "VISA 00000001 CC EXAMPLE.CO | 52,20 EUR 01.01. 10000001",
+            "8bda24d6902b9268",
+        ),
+    ]
+
+
+def test_csv_memo_format_without_counterparty_is_pinned(csv_statement):
+    fee = next(sl for sl in csv_statement.lines if sl.memo == "Kontoführungsentgelt")
+    assert fee.payee == "Gebühren"
+
+
+def test_csv_memo_format_is_pinned(csv_statement):
+    assert [(sl.payee, sl.memo, sl.id) for sl in csv_statement.lines[:2]] == [
+        (
+            "Lastschrift (Einzugsermächtigung) – Musterfirma GmbH",
+            "Beitrag 01/2026",
+            "6f16f3b88fe7e377",
+        ),
+        ("Dauerauftrag – Landlord Name", "Miete 01/2026", "2b2c626d6b3f3b87"),
+    ]
+
+
+def test_version_log_names_the_memo_format(caplog):
+    import logging
+
+    with (
+        patch("pdfplumber.open", return_value=_make_mock_pdf([PAGE_1, PAGE_2])),
+        caplog.at_level(logging.INFO, logger="ofxstatement_consorsbank.plugin"),
+    ):
+        ConsorsParser("fake.pdf").parse()
+    assert "(memo format 1)" in caplog.records[0].getMessage()
+
+
+def test_csv_skipped_lines_count_toward_the_id(tmp_path):
+    # A blank line after the column header shifts the row index, and with it
+    # the FITID (6f16f3b88fe7e377 without it).
+    lines = CSV_SAMPLE.split("\n")
+    header = next(i for i, line in enumerate(lines) if line.startswith("Buchung ;"))
+    f = tmp_path / "skipped.csv"
+    f.write_text(
+        "\n".join([*lines[: header + 1], "", *lines[header + 1 :]]), encoding="utf-8"
+    )
+    sl = ConsorsCSVParser(str(f)).parse().lines[0]
+    assert (sl.payee, sl.memo, sl.id) == (
+        "Lastschrift (Einzugsermächtigung) – Musterfirma GmbH",
+        "Beitrag 01/2026",
+        "98def66720eaed74",
+    )
+
+
+def test_pdf_row_without_continuation_lines_is_pinned():
+    page_1 = PAGE_1.replace(
+        "Counterparty Name\n<TESTDE71XXX> DE00111122223333444455\n", ""
+    )
+    with patch("pdfplumber.open", return_value=_make_mock_pdf([page_1, PAGE_2])):
+        sl = ConsorsParser("fake.pdf").parse().lines[0]
+    assert (sl.payee, sl.memo, sl.id) == ("EURO-UEBERW.", "", "f39d52edbccd1369")
+
+
 # ── Account identity is never guessed (#29) ────────────────────────────────────
 
 
