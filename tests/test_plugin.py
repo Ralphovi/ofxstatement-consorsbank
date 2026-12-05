@@ -804,3 +804,402 @@ def test_warn_on_balance_inconsistency(caplog):
     ):
         ConsorsParser("fake.pdf").parse()
     assert any("Balance check failed" in r.message for r in caplog.records)
+
+
+# ── Account identity is never guessed (#29) ────────────────────────────────────
+
+
+def _parse_pdf(page_1: str):
+    with patch("pdfplumber.open", return_value=_make_mock_pdf([page_1, PAGE_2])):
+        return ConsorsParser("fake.pdf").parse()
+
+
+def test_missing_iban_fails():
+    page = PAGE_1.replace("IBAN DE00123456780000099999\n", "")
+    with pytest.raises(ParseError, match="IBAN was not found"):
+        _parse_pdf(page)
+
+
+def test_counterparty_iban_is_not_taken_as_the_account():
+    # Without its own IBAN line, the first IBAN in the text is a counterparty's
+    # ("<BIC> IBAN" in the transaction details): it must not become ACCTID.
+    page = PAGE_1.replace("IBAN DE00123456780000099999\n", "")
+    assert "DE00111122223333444455" in page + PAGE_2
+    with pytest.raises(ParseError, match="IBAN was not found"):
+        _parse_pdf(page)
+
+
+def test_missing_bic_fails():
+    page = PAGE_1.replace("BIC TESTDE71XXX\n", "")
+    with pytest.raises(ParseError, match="BIC was not found"):
+        _parse_pdf(page)
+
+
+def test_counterparty_bic_is_not_taken_as_the_bank():
+    page = PAGE_1.replace("BIC TESTDE71XXX\n", "")
+    assert "<TESTDEM1XXX>" in page + PAGE_2
+    with pytest.raises(ParseError, match="BIC was not found"):
+        _parse_pdf(page)
+
+
+@pytest.mark.parametrize(
+    "title", ["QUARTALSDEPOTAUSZUG", "Jahresdepotauszug", "Quartals depot auszug"]
+)
+def test_periodic_depot_statement_fails(title):
+    page = f"{title}\nper 31.03.2026\n"
+    with (
+        pytest.raises(ParseError, match="periodic depot statement"),
+        patch("pdfplumber.open", return_value=_make_mock_pdf([page])),
+    ):
+        ConsorsParser("fake.pdf").parse()
+
+
+def test_missing_iban_with_wertpapier_in_details_is_not_a_depot_statement():
+    page = PAGE_1.replace("IBAN DE00123456780000099999\n", "").replace(
+        "Mandate 12345678 Beitrag 01/2026", "Wertpapier-Sparplan 01/2026"
+    )
+    with pytest.raises(ParseError, match="IBAN was not found"):
+        _parse_pdf(page)
+
+
+def test_header_is_read_without_the_column_heading():
+    # Extraction may lose the column heading; the header above the first
+    # transaction row still identifies the account.
+    page_1 = PAGE_1.replace("Text/Verwendungszweck Datum PNNr Wert Soll Haben\n", "")
+    page_2 = "\n".join(
+        line for line in PAGE_2.splitlines() if "Text/Verwendungszweck" not in line
+    )
+    with patch("pdfplumber.open", return_value=_make_mock_pdf([page_1, page_2])):
+        stmt = ConsorsParser("fake.pdf").parse()
+    assert stmt.account_id == "DE00123456780000099999"
+    assert stmt.bank_id == "TESTDE71XXX"
+
+
+def test_missing_statement_date_fails():
+    # Strip every DD.MM.YY(YY) date: the year can then not be established.
+    import re
+
+    page_1 = re.sub(r"\b\d{2}\.\d{2}\.\d{2,4}\b", "", PAGE_1)
+    page_2 = re.sub(r"\b\d{2}\.\d{2}\.\d{2,4}\b", "", PAGE_2)
+    with (
+        pytest.raises(ParseError, match="statement date was not found"),
+        patch("pdfplumber.open", return_value=_make_mock_pdf([page_1, page_2])),
+    ):
+        ConsorsParser("fake.pdf").parse()
+
+
+def test_csv_without_account_number_fails(tmp_path):
+    f = tmp_path / "no-account.csv"
+    f.write_text(
+        CSV_SAMPLE.replace("000099999;Test User", ";Test User", 1), encoding="utf-8"
+    )
+    with pytest.raises(ParseError, match="no account number"):
+        ConsorsCSVParser(str(f)).parse()
+
+
+def test_csv_with_invalid_account_number_fails(tmp_path):
+    f = tmp_path / "bad-account.csv"
+    f.write_text(
+        CSV_SAMPLE.replace("000099999;Test User", "0000X9999;Test User", 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(ParseError, match="1 to 10 digits"):
+        ConsorsCSVParser(str(f)).parse()
+
+
+def test_csv_with_overlong_account_number_fails(tmp_path):
+    f = tmp_path / "long-account.csv"
+    f.write_text(
+        CSV_SAMPLE.replace("000099999;Test User", "12345678901;Test User", 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(ParseError, match="1 to 10 digits"):
+        ConsorsCSVParser(str(f)).parse()
+
+
+def test_labelled_counterparty_identifiers_in_details_are_ignored():
+    # A memo may carry "IBAN ..." / "BIC ..." labels; only the page header
+    # identifies the account.
+    page_1 = PAGE_1.replace("IBAN DE00123456780000099999\n", "").replace(
+        "BIC TESTDE71XXX\n", ""
+    )
+    page_1 = page_1.replace(
+        "Mandate 12345678 Beitrag 01/2026",
+        "Mandate 12345678 IBAN DE00999988887777666655 BIC OTHRDE33XXX",
+    )
+    with pytest.raises(ParseError, match="IBAN was not found"):
+        _parse_pdf(page_1)
+
+
+def test_date_in_transaction_details_is_not_the_statement_date():
+    import re
+
+    strip = lambda t: re.sub(r"\b\d{2}\.\d{2}\.\d{2,4}\b", "", t)
+    page_1 = (
+        strip(PAGE_1.split("Text/Verwendungszweck")[0])
+        + "Text/Verwendungszweck"
+        + (
+            PAGE_1.split("Text/Verwendungszweck")[1].replace(
+                "Mandate 12345678 Beitrag 01/2026", "Rechnung vom 15.12.2024"
+            )
+        )
+    )
+    page_2 = (
+        strip(PAGE_2.split("Text/Verwendungszweck")[0])
+        + "Text/Verwendungszweck"
+        + (PAGE_2.split("Text/Verwendungszweck")[1])
+    )
+    with (
+        pytest.raises(ParseError, match="statement date was not found"),
+        patch("pdfplumber.open", return_value=_make_mock_pdf([page_1, page_2])),
+    ):
+        ConsorsParser("fake.pdf").parse()
+
+
+def test_quoted_column_heading_in_a_memo_does_not_extend_the_header():
+    # Heading lost in extraction; a later memo quotes it. The header still
+    # ends at the first transaction row, so the memo's IBAN is not taken.
+    page_1 = PAGE_1.replace("Text/Verwendungszweck Datum PNNr Wert Soll Haben\n", "")
+    page_1 = page_1.replace("IBAN DE00123456780000099999\n", "").replace(
+        "Mandate 12345678 Beitrag 01/2026",
+        "IBAN DE00999988887777666655 Text/Verwendungszweck",
+    )
+    page_2 = "\n".join(
+        line
+        for line in PAGE_2.splitlines()
+        if "Text/Verwendungszweck" not in line and not line.startswith("IBAN ")
+    )
+    with (
+        pytest.raises(ParseError, match="IBAN was not found"),
+        patch("pdfplumber.open", return_value=_make_mock_pdf([page_1, page_2])),
+    ):
+        ConsorsParser("fake.pdf").parse()
+
+
+def test_statement_without_transactions_or_column_heading_keeps_its_header():
+    page = BALANCE_HEADER_INLINE.replace(
+        "Text/Verwendungszweck Datum PNNr Wert Soll Haben\n", ""
+    )
+    with patch("pdfplumber.open", return_value=_make_mock_pdf([page])):
+        stmt = ConsorsParser("fake.pdf").parse()
+    assert stmt.account_id == "DE00123456780000099999"
+
+
+def test_compact_closing_date_label_gives_the_statement_date():
+    page = "\n".join(
+        line
+        for line in BALANCE_HEADER_SPLIT.splitlines()
+        if not line.startswith("Datum ")
+    )
+    with patch("pdfplumber.open", return_value=_make_mock_pdf([page])):
+        stmt = ConsorsParser("fake.pdf").parse()
+    assert stmt.account_id == "DE00123456780000099999"
+
+
+def test_compact_closing_date_with_a_four_digit_year():
+    page = "\n".join(
+        line
+        for line in BALANCE_HEADER_SPLIT.splitlines()
+        if not line.startswith("Datum ")
+    ).replace("Kontostandzum30.05.25", "Kontostandzum30.05.2025")
+    with patch("pdfplumber.open", return_value=_make_mock_pdf([page])):
+        stmt = ConsorsParser("fake.pdf").parse()
+    assert stmt.lines, "fixture must have transactions"
+    assert all(line.date.year == 2025 for line in stmt.lines)
+
+
+def test_drifted_first_row_ends_the_header():
+    # Heading lost, first row without PNNr (TXN_ROW_RE misses it): its
+    # details must not be read as header.
+    page_1 = PAGE_1.replace("Text/Verwendungszweck Datum PNNr Wert Soll Haben\n", "")
+    page_1 = page_1.replace("IBAN DE00123456780000099999\n", "")
+    page_1 = page_1.replace(
+        "EURO-UEBERW. 02.01. 8420 01.01. 25,47+\nCounterparty Name\n",
+        "EURO-UEBERW. 02.01. 01.01. 25,47+\nIBAN DE00999988887777666655\n",
+    )
+    page_2 = "\n".join(
+        line
+        for line in PAGE_2.splitlines()
+        if "Text/Verwendungszweck" not in line and not line.startswith("IBAN ")
+    )
+    with (
+        pytest.raises(ParseError, match="IBAN was not found"),
+        patch("pdfplumber.open", return_value=_make_mock_pdf([page_1, page_2])),
+    ):
+        ConsorsParser("fake.pdf").parse()
+
+
+def test_one_line_closing_balance_does_not_end_the_header():
+    page_1 = PAGE_1.replace(
+        "Kontostand zum 31.01.26\n843,42+\n", "Kontostand zum 31.01.26 843,42+\n"
+    )
+    stmt = _parse_pdf(page_1)
+    assert stmt.account_id == "DE00123456780000099999"
+
+
+def test_drifted_row_mentioning_saldo_still_ends_the_header():
+    page_1 = PAGE_1.replace("Text/Verwendungszweck Datum PNNr Wert Soll Haben\n", "")
+    page_1 = page_1.replace("IBAN DE00123456780000099999\n", "")
+    page_1 = page_1.replace(
+        "EURO-UEBERW. 02.01. 8420 01.01. 25,47+\nCounterparty Name\n",
+        "SALDO-UEBERTRAG 02.01. 01.01. 25,47+\nIBAN DE00999988887777666655\n",
+    )
+    page_2 = "\n".join(
+        line
+        for line in PAGE_2.splitlines()
+        if "Text/Verwendungszweck" not in line and not line.startswith("IBAN ")
+    )
+    with (
+        pytest.raises(ParseError, match="IBAN was not found"),
+        patch("pdfplumber.open", return_value=_make_mock_pdf([page_1, page_2])),
+    ):
+        ConsorsParser("fake.pdf").parse()
+
+
+def test_labelled_statement_date_wins_over_an_earlier_closing_date():
+    # A January statement whose header shows the previous year's closing date
+    # first: the year comes from "Datum".
+    page_1 = PAGE_1.replace("Kontostand zum 31.01.26\n", "Kontostand zum 31.12.25\n")
+    stmt = _parse_pdf(page_1)
+    assert all(line.date.year == 2026 for line in stmt.lines)
+
+
+def test_periodic_depot_statement_with_an_iban_fails():
+    page = "QUARTALSDEPOTAUSZUG\nDatum 31.03.26\nBIC TESTDE71XXX\nIBAN DE00123456780000099999\n"
+    with (
+        pytest.raises(ParseError, match="periodic depot statement"),
+        patch("pdfplumber.open", return_value=_make_mock_pdf([page])),
+    ):
+        ConsorsParser("fake.pdf").parse()
+
+
+def test_invalid_labelled_date_falls_back_to_a_valid_one():
+    page_1 = PAGE_1.replace("Datum 31.01.26 ", "Datum 00.00.26 ")
+    stmt = _parse_pdf(page_1)
+    assert all(line.date.year == 2026 for line in stmt.lines)
+
+
+def test_periodic_depot_title_in_a_memo_is_not_the_document():
+    page_1 = PAGE_1.replace(
+        "Mandate 12345678 Beitrag 01/2026", "Gebuehr Jahresdepotauszug 2025"
+    )
+    stmt = _parse_pdf(page_1)
+    assert stmt.account_id == "DE00123456780000099999"
+
+
+def test_identifiers_split_from_their_labels():
+    page_1 = PAGE_1.replace("BIC TESTDE71XXX\n", "BIC\nTESTDE71XXX\n").replace(
+        "IBAN DE00123456780000099999\n", "IBAN\nDE00123456780000099999\n"
+    )
+    stmt = _parse_pdf(page_1)
+    assert stmt.account_id == "DE00123456780000099999"
+    assert stmt.bank_id == "TESTDE71XXX"
+
+
+def test_continuation_page_without_its_header_gives_no_identity():
+    # Page 2 lost its repeated header and opens with wrapped details that
+    # carry a labelled IBAN; page 1 lacks its own IBAN.
+    page_1 = PAGE_1.replace("IBAN DE00123456780000099999\n", "")
+    page_2 = "IBAN DE00999988887777666655\n" + "\n".join(
+        line
+        for line in PAGE_2.splitlines()
+        if not line.startswith(("IBAN ", "Kontoauszug "))
+    )
+    with (
+        pytest.raises(ParseError, match="IBAN was not found"),
+        patch("pdfplumber.open", return_value=_make_mock_pdf([page_1, page_2])),
+    ):
+        ConsorsParser("fake.pdf").parse()
+
+
+def test_inline_dated_closing_balance_after_another_column():
+    page_1 = PAGE_1.replace("Soll Haben\n", "", 1).replace(
+        "Kontostand zum 31.01.26\n843,42+\n",
+        "Soll Haben Kontostand zum 31.01.26 843,42+\n",
+    )
+    stmt = _parse_pdf(page_1)
+    assert stmt.account_id == "DE00123456780000099999"
+
+
+def test_other_header_date_is_not_the_statement_date():
+    import re
+
+    page_1 = re.sub(
+        r"\b\d{2}\.\d{2}\.\d{2}\b", "", PAGE_1.split("Text/Verwendungszweck")[0]
+    )
+    page_1 = (
+        "Vertrag vom 31.01.20\n"
+        + page_1
+        + "Text/Verwendungszweck"
+        + (PAGE_1.split("Text/Verwendungszweck")[1])
+    )
+    page_2 = re.sub(r"\b\d{2}\.\d{2}\.\d{2}\b", "", PAGE_2)
+    with (
+        pytest.raises(ParseError, match="statement date was not found"),
+        patch("pdfplumber.open", return_value=_make_mock_pdf([page_1, page_2])),
+    ):
+        ConsorsParser("fake.pdf").parse()
+
+
+def test_wrapped_first_row_amount_ends_the_header():
+    page_1 = PAGE_1.replace("Text/Verwendungszweck Datum PNNr Wert Soll Haben\n", "")
+    page_1 = page_1.replace("IBAN DE00123456780000099999\n", "")
+    page_1 = page_1.replace(
+        "EURO-UEBERW. 02.01. 8420 01.01. 25,47+\nCounterparty Name\n",
+        "EURO-UEBERW. 02.01. 8420 01.01.\n25,47+\nIBAN DE00999988887777666655\n",
+    )
+    page_2 = "\n".join(
+        line
+        for line in PAGE_2.splitlines()
+        if "Text/Verwendungszweck" not in line and not line.startswith("IBAN ")
+    )
+    with (
+        pytest.raises(ParseError, match="IBAN was not found"),
+        patch("pdfplumber.open", return_value=_make_mock_pdf([page_1, page_2])),
+    ):
+        ConsorsParser("fake.pdf").parse()
+
+
+def test_periodic_depot_title_with_depot_columns_names_the_file():
+    page = "Jahresdepotauszug\nWertpapierbezeichnung Stück Kurs\n"
+    with (
+        pytest.raises(ParseError, match="periodic depot statement"),
+        patch("pdfplumber.open", return_value=_make_mock_pdf([page])),
+    ):
+        ConsorsParser("fake.pdf").parse()
+
+
+def test_datum_label_with_a_colon():
+    page_1 = PAGE_1.replace("Datum 31.01.26 ", "Datum: 31.12.26 ").replace(
+        "Kontostand zum 31.01.26\n", "Kontostand zum 31.12.25\n"
+    )
+    stmt = _parse_pdf(page_1)
+    # "Datum: 31.12.26" wins over the 2025 closing date
+    assert all(line.date.year == 2026 for line in stmt.lines)
+
+
+def test_only_the_first_page_header_identifies_the_statement():
+    page_1 = PAGE_1.replace("IBAN DE00123456780000099999\n", "")
+    with (
+        pytest.raises(ParseError, match="IBAN was not found"),
+        patch("pdfplumber.open", return_value=_make_mock_pdf([page_1, PAGE_2])),
+    ):
+        ConsorsParser("fake.pdf").parse()
+
+
+def test_account_fields_on_the_column_heading_line():
+    page_1 = PAGE_1.replace(
+        "IBAN DE00123456780000099999\nText/Verwendungszweck",
+        "IBAN DE00123456780000099999 Text/Verwendungszweck",
+    )
+    stmt = _parse_pdf(page_1)
+    assert stmt.account_id == "DE00123456780000099999"
+
+
+def test_mention_of_a_periodic_depot_statement_is_not_its_title():
+    page_1 = PAGE_1.replace(
+        "Kontotyp Girokonto\n",
+        "Kontotyp Girokonto\nIhren Jahresdepotauszug finden Sie im OnlineArchiv.\n",
+    )
+    stmt = _parse_pdf(page_1)
+    assert stmt.account_id == "DE00123456780000099999"

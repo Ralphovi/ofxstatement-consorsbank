@@ -135,8 +135,8 @@ INCOME_DETECT_RE = re.compile(
 # statements has them).  A document with these but no recognised header is
 # rejected rather than handed to the bank-statement parser.
 DEPOT_MARKER_RE = re.compile(r"ORDERABRECHNUNG|Wertpapierbezeichnung")
-# Periodic depot statements stay with the bank parser, which warns and
-# returns no transactions for them.
+# Periodic depot statements stay with the bank parser, which rejects them
+# as unsupported.
 PERIODIC_DEPOT_RE = re.compile(r"QUARTALSDEPOTAUSZUG|JAHRESDEPOTAUSZUG")
 ORDER_DETECT_RE = re.compile(r"ORDERABRECHNUNG(?:KAUF|VERKAUF)(?:-?KORREKTUR)?AM\d")
 VORAB_HDR_RE = re.compile(r"VorabpauschaleWertpapierbezeichnung")
@@ -226,7 +226,9 @@ def detect_depot_document(lines: list[str]) -> str | None:
         return "vorab"
     if INCOME_DETECT_RE.search(compact):
         return "income"
-    if DEPOT_MARKER_RE.search(compact) and not PERIODIC_DEPOT_RE.search(compact):
+    if DEPOT_MARKER_RE.search(compact) and not PERIODIC_DEPOT_RE.search(
+        compact.upper()
+    ):
         raise ParseError(
             0, "looks like a depot document, but its layout is not recognised"
         )
