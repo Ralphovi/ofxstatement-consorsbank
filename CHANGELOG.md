@@ -7,6 +7,19 @@
   in the README, logged with the plugin version, and pinned by a golden test,
   so a change to it is always a deliberate, versioned one.
 
+### Changed
+- The account identity is never guessed: a PDF statement without its own
+  IBAN or BIC, or without a statement date, and a CSV export without a valid
+  account number, now fail the conversion instead of writing
+  `ACCTID UNKNOWN`, an empty `BANKID`, or transactions dated in the current
+  year. Periodic depot statements fail with an error instead of producing an
+  empty statement.
+
+### Fixed
+- The account's own IBAN and BIC are read only from their labelled header
+  lines; before, a statement whose header lacked one took the first
+  counterparty IBAN or BIC in the transaction details.
+
 ## [0.3.0] - 2026-11-21
 
 ### Added
