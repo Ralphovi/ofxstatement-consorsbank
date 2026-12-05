@@ -165,7 +165,7 @@ Cash withdrawals at foreign ATMs appear in Consorsbank statements as
 contain any of:
 
 - A BLZ-format counterparty line: `< 760 300 80 >` (spaced digit groups, not a BIC)
-- A VISA card reference with SB suffix: `VISA06254016SB`
+- A VISA card reference with SB suffix: `VISA00000001SB`
 - An ATM terminal number: `SB 30`, `SB 4`
 - A bank name in the payee for PNNr 8999 transactions: `VR BANK …`, `SPARKASSE …`
 
@@ -180,7 +180,7 @@ changed across statement generations:
   as `< 760 300 80 >` with spaces between digit groups.
 - Withdrawals processed via the VISA network (PNNr 8999) go through the same
   code path as VISA card purchases and carry a card reference such as
-  `VISA 06254016 VRB-A-OAL`.  The only difference from a merchant purchase
+  `VISA 00000001 VRB-A-OAL`.  The only difference from a merchant purchase
   is that the payee is a bank rather than a shop.
 - Some ATM terminals identify themselves with an *SB* suffix
   (*Selbstbedienung*, i.e. self-service) or a terminal number (`SB 30`).
