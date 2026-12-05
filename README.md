@@ -27,7 +27,14 @@ directly from the portal qualify.
 
 Quarterly and annual depot statements (`QUARTALSDEPOTAUSZUG`,
 `JAHRESDEPOTAUSZUG`) have a different format and are not supported — the
-plugin will log a clear warning and produce no transactions for those files.
+conversion fails with an error naming the file.
+
+The account is identified by the IBAN and BIC on the statement's labelled
+header lines (`IBAN …`, `BIC …`); the CSV export's IBAN is computed from its
+account number. If either cannot be read, or the statement date is missing,
+the conversion fails instead of writing a placeholder account (such as
+`UNKNOWN`) or guessing the year. IBANs and BICs of counterparties in the
+transaction details are never used for the account.
 
 ### Depot documents (investment transactions)
 

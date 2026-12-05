@@ -39,7 +39,11 @@ from ofxstatement.plugin import Plugin
 from ofxstatement.statement import Statement, StatementLine
 
 from ofxstatement_consorsbank import MEMO_FORMAT_VERSION, plugin_version
-from ofxstatement_consorsbank.depot import DepotDocument, detect_depot_document
+from ofxstatement_consorsbank.depot import (
+    PERIODIC_DEPOT_RE,
+    DepotDocument,
+    detect_depot_document,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,17 +82,30 @@ AMOUNT_ONLY_RE = re.compile(r"^([\d.]+,\d{2}[+\-])\s*$")
 # "Kontostand zum DD.MM.YY" line on page 1 carries the statement closing date.
 # Distinct from the BALANCE_RE checkpoints which appear inside the body.
 HEADER_CLOSING_DATE_RE = re.compile(
-    r"Kontostand\s*zum\s*(\d{2})\.(\d{2})\.(\d{2}|\d{4})"
+    r"Kontostand\s*zum\s*(\d{2})\.(\d{2})\.(\d{4}|\d{2})(?!\d)"
 )
 
-# Statement header date: first occurrence of DD.MM.YY or DD.MM.YYYY
-STMT_DATE_RE = re.compile(r"\b(\d{2})\.(\d{2})\.(\d{2}|\d{4})\b")
+# A transaction row's dates carry no year ("DD.MM."); header dates do
+YEARLESS_DATE_RE = re.compile(r"\b\d{2}\.\d{2}\.(?!\d)")
 
+# The header's own balance lines, which end like a transaction row
+HEADER_BALANCE_LINE_RE = re.compile(
+    r"\s*(?:Buchungssaldo|Kontostand\s*zum)", re.IGNORECASE
+)
+
+# The labelled statement date ("Datum DD.MM.YY"), preferred over any other
+STMT_DATUM_RE = re.compile(r"\bDatum[:\s]+(\d{2})\.(\d{2})\.(\d{4}|\d{2})(?!\d)")
+
+
+# The account's own IBAN and BIC: only on their labelled header lines. A
+# counterparty's IBAN and BIC appear unlabelled in transaction details
+# ("<BIC> IBAN"), so an unanchored search would take a counterparty's when the
+# header lacks one.
 # IBAN (DE + 20 digits, possibly space-separated)
-IBAN_RE = re.compile(r"\b(DE\d{2}(?:\s?\d{4}){4}\s?\d{2})\b")
+IBAN_RE = re.compile(r"\bIBAN[:\s]+(DE\d{2}(?:\s?\d{4}){4}\s?\d{2})\b")
 
 # BIC (4 letters + DE + 2 alphanum + optional 3 alphanum)
-BIC_RE = re.compile(r"\b([A-Z]{4}DE[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b")
+BIC_RE = re.compile(r"\bBIC[:\s]+([A-Z]{4}DE[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b")
 
 # Kontotyp line
 KONTO_TYPE_RE = re.compile(r"Kontotyp[:\s]+(\S+)", re.IGNORECASE)
@@ -98,11 +115,6 @@ PAGE_HDR_RE = re.compile(r"^Kontoauszug\s+\d+\s+Konto-Nr\.")
 
 # Column-header row – skip these lines
 COL_HDR_RE = re.compile(r"Text/Verwendungszweck")
-
-# Depot/securities statement marker – these documents have no IBAN and are not supported
-DEPOT_HDR_RE = re.compile(
-    r"\b(Depot(?:auszug|-Nr\.?)|Depotinhaber|Wertpapier)", re.IGNORECASE
-)
 
 # ATM cash withdrawal indicators in LASTSCHRIFT continuation lines:
 #   BLZ counterparty format  < 760 300 80 >   (digits with spaces, never a BIC)
@@ -272,6 +284,64 @@ def _make_iban(account_number: str) -> str:
     return f"DE{check:02d}{bban}"
 
 
+def _valid_date(m: re.Match[str] | None) -> datetime | None:
+    """The DD.MM.YY(YY) date of a match, or None if there is none or it is invalid."""
+    if m is None:
+        return None
+    year = int(m.group(3))
+    try:
+        return datetime(
+            year + 2000 if year < 100 else year, int(m.group(2)), int(m.group(1))
+        )
+    except ValueError:
+        return None
+
+
+def _statement_date(text: str) -> datetime | None:
+    """The statement date: the labelled "Datum", else the "Kontostand zum" date.
+
+    Only these fields date the statement; any other date in the header (a
+    contract date, say) does not. "Datum" wins because the closing date may
+    lie in the previous year.
+    """
+    for regex in (STMT_DATUM_RE, HEADER_CLOSING_DATE_RE):
+        for m in regex.finditer(text):
+            if (date := _valid_date(m)) is not None:
+                return date
+    return None
+
+
+def _page_header(page_lines: list[str]) -> list[str]:
+    """The lines of a page above its transaction table.
+
+    The table starts at the first column heading, transaction row or balance
+    checkpoint, whichever comes first, so a heading lost in extraction (or a
+    memo that quotes one) never moves the boundary below a transaction's
+    details. A page with none of them holds no transaction details and is
+    header throughout.
+    """
+    for i, line in enumerate(page_lines):
+        heading = COL_HDR_RE.search(line)
+        if heading and line[: heading.start()].strip():
+            # Header text extracted onto the heading's line stays header.
+            return [*page_lines[:i], line[: heading.start()]]
+        if (
+            heading
+            or TXN_ROW_RE.match(line.strip())
+            or BALANCE_RE.search(line)
+            # A row whose layout drifted from TXN_ROW_RE; the header's own
+            # balance lines ("Kontostand zum", "Buchungssaldo") are not rows.
+            # Any row, even one whose layout drifted or whose amount wrapped
+            # onto the next line, carries a yearless booking date; header
+            # dates carry a year.
+            or (
+                YEARLESS_DATE_RE.search(line) and not HEADER_BALANCE_LINE_RE.match(line)
+            )
+        ):
+            return page_lines[:i]
+    return page_lines
+
+
 def _make_id(date: datetime, amount: Decimal, memo: str, ref: str) -> str:
     """Stable 16-hex-char transaction ID derived from key fields."""
     raw = f"{date.isoformat()}|{amount}|{ref}|{memo}"
@@ -338,6 +408,10 @@ class ConsorsParser(StatementParser[str]):
         )
         logger.info("Parsing %s", self.fin)
         all_lines: list[str] = []
+        # Each page's header: its lines above the column header. The account's
+        # identity and the statement date are read only from these, never
+        # from transaction details.
+        page_headers: list[str] = []
         try:
             pdf_cm = pdfplumber.open(self.fin)
         except Exception as exc:
@@ -353,6 +427,10 @@ class ConsorsParser(StatementParser[str]):
                 page_lines = text.splitlines()
                 logger.debug("  Page %d/%d: %d lines", i, n_pages, len(page_lines))
                 all_lines.extend(page_lines)
+                # The first page carries the full header; later pages may open
+                # with wrapped transaction details, so they are not read.
+                if i == 1:
+                    page_headers.append("\n".join(_page_header(page_lines)))
         logger.info("PDF: %d page(s), %d lines total", n_pages, len(all_lines))
 
         depot_kind = detect_depot_document(all_lines)
@@ -363,11 +441,11 @@ class ConsorsParser(StatementParser[str]):
             logger.info("Done: %d investment transaction(s)", len(stmt.invest_lines))
             return stmt
 
-        self._parse_header(all_lines)
+        self._parse_header(page_headers)
 
         stmt = Statement(
-            account_id=self.iban or "UNKNOWN",
-            bank_id=self.bic or None,
+            account_id=self.iban,
+            bank_id=self.bic,
             currency="EUR",
             account_type=self.account_type,
         )
@@ -531,99 +609,72 @@ class ConsorsParser(StatementParser[str]):
 
     # ── Header parsing ─────────────────────────────────────────────────────────
 
-    def _parse_header(self, lines: list[str]) -> None:
-        """Extract IBAN, BIC, account type and statement date from the first page.
+    def _parse_header(self, pages: list[str]) -> None:
+        """Read IBAN, BIC, account type and statement date from the header.
 
-        Scans all lines but exits as soon as all four fields are found, so large
-        PDFs are not penalised. Own IBAN always appears in the page header before
-        any transaction continuation lines, so the first IBAN hit is correct.
+        ``pages`` are the page headers only (``_page_header``), never
+        transaction details, so a counterparty's labelled IBAN or BIC, or a
+        date in a memo, cannot be taken for the account's. Each page's header
+        is searched as one text, so a label and its value split across lines
+        still match, but no match spans two pages.
         """
-        found_kontotyp = False
 
-        for line_num, line in enumerate(lines, 1):
-            if not self.iban:
-                m = IBAN_RE.search(line)
-                if m:
-                    self.iban = re.sub(r"\s+", "", m.group(1))
-                    # Mask all but the country code and last 4 chars
-                    masked = self.iban[:4] + "…" + self.iban[-4:]
-                    logger.debug(
-                        "Line %d: IBAN found: %s (%d chars)",
-                        line_num,
-                        masked,
-                        len(self.iban),
-                    )
+        def first(regex: re.Pattern[str]) -> re.Match[str] | None:
+            return next((m for page in pages if (m := regex.search(page))), None)
 
-            if not self.bic:
-                m = BIC_RE.search(line)
-                if m:
-                    self.bic = m.group(1)
-                    logger.debug("Line %d: BIC found: %s", line_num, self.bic)
+        text = "\n".join(pages)
 
-            if not self.stmt_year:
-                m = STMT_DATE_RE.search(line)
-                if m:
-                    year_raw = int(m.group(3))
-                    year = year_raw + 2000 if year_raw < 100 else year_raw
-                    self.stmt_year = year
-                    self.stmt_month = int(m.group(2))
-                    logger.debug(
-                        "Line %d: statement date: month=%s year=%d",
-                        line_num,
-                        m.group(2),
-                        year,
-                    )
+        # The account identity and the statement date are never guessed: a
+        # statement without them would be written under a made-up account or
+        # with transactions in the wrong year.
+        # The title, not a mention: a header line that begins with it.
+        if any(
+            PERIODIC_DEPOT_RE.match(re.sub(r"\s+", "", line).upper())
+            for line in text.splitlines()
+        ):
+            raise ParseError(
+                0,
+                f"{self.fin!r} appears to be a periodic depot statement "
+                "(Quartalsdepotauszug / Jahresdepotauszug), which this plugin "
+                "does not support. Only Konto statements (Girokonto, "
+                "Tagesgeldkonto, Verrechnungskonto) and depot transaction "
+                "documents are converted.",
+            )
 
-            if not found_kontotyp:
-                m = KONTO_TYPE_RE.search(line)
-                if m:
-                    found_kontotyp = True
-                    kt = m.group(1).lower()
-                    if "tagesgeld" in kt:
-                        self.account_type = "SAVINGS"
-                    elif "verrechnungskonto" in kt:
-                        self.account_type = "MONEYMRKT"
-                    else:
-                        self.account_type = "CHECKING"
-                    logger.debug(
-                        "Line %d: Kontotyp: %r → %s",
-                        line_num,
-                        m.group(1),
-                        self.account_type,
-                    )
+        m = first(IBAN_RE)
+        if not m:
+            raise ParseError(
+                0, f"{self.fin!r}: the account's IBAN was not found ('IBAN ...' line)."
+            )
+        self.iban = re.sub(r"\s+", "", m.group(1))
+        logger.debug("IBAN found: %s…%s", self.iban[:4], self.iban[-4:])
 
-            if self.iban and self.bic and self.stmt_year and found_kontotyp:
-                logger.debug("All header fields found by line %d", line_num)
-                break
+        m = first(BIC_RE)
+        if not m:
+            raise ParseError(
+                0, f"{self.fin!r}: the account's BIC was not found ('BIC ...' line)."
+            )
+        self.bic = m.group(1)
+        logger.debug("BIC found: %s", self.bic)
 
-        if not self.iban:
-            if any(DEPOT_HDR_RE.search(line) for line in lines[:100]):
-                logger.warning(
-                    "This file appears to be a depot/securities statement "
-                    "(Quartalsdepotauszug / Jahresdepotauszug) — not supported by this plugin. "
-                    "Only Konto statements (Girokonto, Tagesgeldkonto, Verrechnungskonto) are parsed. "
-                    "Output will contain 0 transactions."
-                )
+        date = next((d for page in pages if (d := _statement_date(page))), None)
+        if date is None:
+            raise ParseError(
+                0, f"{self.fin!r}: the statement date was not found in the header."
+            )
+        self.stmt_year, self.stmt_month = date.year, date.month
+        logger.debug("Statement date: month=%02d year=%d", date.month, date.year)
+
+        m = first(KONTO_TYPE_RE)
+        if m:
+            kt = m.group(1).lower()
+            if "tagesgeld" in kt:
+                self.account_type = "SAVINGS"
+            elif "verrechnungskonto" in kt:
+                self.account_type = "MONEYMRKT"
             else:
-                logger.warning(
-                    "IBAN not found in %d lines — output will use account_id=UNKNOWN",
-                    len(lines),
-                )
-        if not self.bic and self.iban:
-            # Only warn about missing BIC separately if IBAN was found (depot warning covers both)
-            logger.warning(
-                "BIC not found in %d lines — bank_id will be unset", len(lines)
-            )
-        if not self.stmt_year:
-            now = datetime.now()
-            self.stmt_year = now.year
-            self.stmt_month = now.month
-            logger.warning(
-                "Statement date not found in %d lines; falling back to %02d/%d",
-                len(lines),
-                self.stmt_month,
-                self.stmt_year,
-            )
+                self.account_type = "CHECKING"
+            logger.debug("Kontotyp: %r → %s", m.group(1), self.account_type)
 
     # ── Transaction parsing ────────────────────────────────────────────────────
 
@@ -878,7 +929,17 @@ class ConsorsCSVParser(StatementParser[str]):
 
         # Row 1: account number ; holder ; export date
         account_number = lines[1].split(";")[0].strip() if len(lines) > 1 else ""
-        iban = _make_iban(account_number) if account_number else "UNKNOWN"
+        if not account_number:
+            raise ParseError(
+                0, f"{self.fin!r}: no account number in the second line of the export."
+            )
+        if not re.fullmatch(r"[0-9]{1,10}", account_number):
+            raise ParseError(
+                0,
+                f"{self.fin!r}: the account number must be 1 to 10 digits, "
+                f"got {len(account_number)} character(s).",
+            )
+        iban = _make_iban(account_number)
         masked = iban[:4] + "…" + iban[-4:] if len(iban) > 8 else iban
         logger.debug("CSV: IBAN %s", masked)
 
